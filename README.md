@@ -119,12 +119,12 @@ NetumPrinter(port=None, baudrate=9600, auto_discover=True, check_status=None, ad
 - `address`: macOS only. Bluetooth address (e.g., "66-22-fa-2b-78-f1"); connects over RFCOMM
 - `baudrate`: Connection speed (default: 9600)
 - `auto_discover`: Automatically find the first available printer
-- `check_status`: Ask the printer for its status on connect, and fail if it does not answer. Default: on for macOS, off elsewhere
+- `check_status`: Ask the printer for its status on connect, and fail unless `is_online()` is true. Default: on for macOS, off elsewhere
 
 #### Methods
 - `connect()` - Connect to printer (returns True/False)
 - `get_status()` - Real-time status byte (ESC/POS `DLE EOT 1`), or None if the printer does not answer
-- `is_online()` - True if the printer answers and reports itself online
+- `is_online()` - True if the printer answers online. With no answer, true only on an open macOS RFCOMM channel (see below); a serial port with no answer is offline
 - `disconnect()` - Disconnect from printer
 - `print_text(text)` - Print raw text or bytes
 - `print_line(text)` - Print text with newline
@@ -198,6 +198,19 @@ status and fails if it gets no answer, so a print never silently goes nowhere.
 3. Try a different COM port if multiple are available
 4. Check if the printer needs to be "connected" in Bluetooth settings
 
+### Printer stops answering status after a picture
+After printing a raster picture (`GS v 0`), the NT-1809D stops answering
+every status request (`DLE EOT 1` to `4`) until it is switched off. It still
+prints. `ESC @` does not bring the answers back. On macOS, `is_online()`
+therefore counts an open RFCOMM channel as online when no answer comes, and
+prints a note once. While the printer is quiet, a paper-out state cannot be
+seen. To see the raw answers, stop anything else using the printer and run:
+
+```bash
+.venv/bin/python status_probe.py          # status answers only
+.venv/bin/python status_probe.py --print  # print one line first, no status check
+```
+
 ### Print Issues
 1. Make sure paper is loaded correctly
 2. Check if printer needs charging
@@ -215,5 +228,7 @@ This library has been tested with:
 ├── netum_printer.py    # Core printer interface module
 ├── macos_rfcomm.py     # macOS Bluetooth transport (IOBluetooth RFCOMM)
 ├── main.py            # Development/testing script
+├── print_agent.py     # Prints jobs from the JOCodes /printer page (see its docstring)
+├── status_probe.py    # Shows the printer's raw status answers
 └── README.md          # This documentation
 ```
