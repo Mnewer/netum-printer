@@ -86,6 +86,7 @@ class NetumPrinter:
         self.check_status = sys.platform == 'darwin' if check_status is None else check_status
         self.connection = None
         self.is_connected = False
+        self._quiet_warned = False
         self.address = address
         self.port = port
 
@@ -156,7 +157,7 @@ class NetumPrinter:
             self.is_connected = True
 
             if self.check_status and not self.is_online():
-                print(f"Connected to {target}, but the printer did not answer a status request.")
+                print(f"Connected to {target}, but the printer did not answer a status request or reported itself offline.")
                 print("Nothing sent to it would print. See Troubleshooting in the README.")
                 self.disconnect()
                 return False
@@ -203,13 +204,28 @@ class NetumPrinter:
 
     def is_online(self) -> bool:
         """
-        Check that the printer answers and reports itself online
+        Check that the printer is there and not offline
+
+        A status reply decides when there is one. Without a reply, only an
+        open macOS RFCOMM channel counts: it opens only to a live printer and
+        closes when the link drops. The NT-1809D stops answering status after
+        printing a raster image but still prints, so a strict check would
+        lock it out until it is switched off. A serial port gets no such
+        fallback: /dev/cu.* accepts and drops writes with no live link.
 
         Returns:
-            True if the printer replied and is online, False otherwise
+            True if the printer replied online, or (macOS RFCOMM only) stayed
+            silent on an open channel; False otherwise
         """
         status = self.get_status()
-        return status is not None and not status & STATUS_OFFLINE_BIT
+        if status is not None:
+            return not status & STATUS_OFFLINE_BIT
+        if self.address and self.connection is not None and getattr(self.connection, "is_open", False):
+            if not self._quiet_warned:
+                print("Printer did not answer status; the open Bluetooth channel counts as online.")
+                self._quiet_warned = True
+            return True
+        return False
 
     def print_text(self, text: Union[str, bytes]) -> bool:
         """
