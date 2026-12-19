@@ -34,6 +34,9 @@ POLL_SECONDS = 3
 # open to a printer that is off blocks for several seconds.
 OFFLINE_RETRY_SECONDS = 15
 HTTP_TIMEOUT = 10
+# jocodes.com sits behind Cloudflare, which refuses Python's default
+# User-Agent ("Python-urllib/...") with 403, error code 1010.
+USER_AGENT = "netum-print-agent/1.0"
 WIDTH = 32  # characters per line on 58 mm paper
 
 # ESC/POS: initialise, then select code page 16 (WPC1252) so æ, ø and å
@@ -73,6 +76,7 @@ class Api:
             headers={
                 "authorization": f"Bearer {self.token}",
                 "content-type": "application/json",
+                "user-agent": USER_AGENT,
             },
             method="POST",
         )
