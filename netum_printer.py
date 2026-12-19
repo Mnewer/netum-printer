@@ -10,9 +10,18 @@ Supports automatic printer discovery or manual configuration.
 
 import serial
 import serial.tools.list_ports
+import sys
 import time
 import re
 from typing import Optional, Union, List
+
+# macOS system serial ports that are never a printer.
+MACOS_SYSTEM_PORTS = ('debug-console', 'Bluetooth-Incoming-Port')
+
+# ESC/POS real-time status request (DLE EOT 1). The printer answers with one
+# status byte; bit 3 (0x08) set means offline. It prints nothing.
+STATUS_REQUEST = b'\x10\x04\x01'
+STATUS_OFFLINE_BIT = 0x08
 
 
 def discover_netum_printers() -> List[dict]:
@@ -25,9 +34,16 @@ def discover_netum_printers() -> List[dict]:
     """
     printers = []
     
-    # Get all Bluetooth COM ports
     ports = list(serial.tools.list_ports.comports())
-    bt_ports = [p for p in ports if 'bluetooth' in p.description.lower()]
+    if sys.platform == 'darwin':
+        # macOS names a paired SPP device /dev/cu.<device name> and gives
+        # pyserial no description ('n/a'), so match on the device path.
+        bt_ports = [p for p in ports
+                    if p.device.startswith('/dev/cu.')
+                    and not any(name in p.device for name in MACOS_SYSTEM_PORTS)]
+    else:
+        # Windows: Bluetooth COM ports say "Bluetooth" in the description
+        bt_ports = [p for p in ports if 'bluetooth' in p.description.lower()]
     
     for port in bt_ports:
         printer_info = {
@@ -54,7 +70,8 @@ def discover_netum_printers() -> List[dict]:
 class NetumPrinter:
     """Interface for Netum Bluetooth thermal printers"""
     
-    def __init__(self, port: Optional[str] = None, baudrate: int = 9600, auto_discover: bool = True):
+    def __init__(self, port: Optional[str] = None, baudrate: int = 9600, auto_discover: bool = True,
+                 check_status: Optional[bool] = None):
         """
         Initialize printer connection parameters
         
@@ -62,8 +79,13 @@ class NetumPrinter:
             port: COM port for the printer (None for auto-discovery)
             baudrate: Connection speed (default: 9600)
             auto_discover: Automatically find the first available Netum printer
+            check_status: Ask the printer for its status on connect and fail if
+                it does not answer. Default: on for macOS, off elsewhere.
         """
         self.baudrate = baudrate
+        # On macOS a stale pairing opens the port and accepts writes, but drops
+        # them without an error. Only a status reply proves the link is live.
+        self.check_status = sys.platform == 'darwin' if check_status is None else check_status
         self.connection: Optional[serial.Serial] = None
         self.is_connected = False
         
@@ -117,6 +139,14 @@ class NetumPrinter:
                 write_timeout=3
             )
             self.is_connected = True
+
+            if self.check_status and not self.is_online():
+                print(f"Port {self.port} opened, but the printer did not answer a status request.")
+                print("Nothing sent to it would print. On macOS this happens after the")
+                print("first connection closes: pair the printer again (PIN 1234). See README.")
+                self.disconnect()
+                return False
+
             print(f"Connected to Netum printer on {self.port}")
             return True
             
@@ -136,6 +166,34 @@ class NetumPrinter:
             self.is_connected = False
             print("Disconnected from printer")
     
+    def get_status(self) -> Optional[int]:
+        """
+        Ask the printer for its real-time status (ESC/POS DLE EOT 1)
+
+        Returns:
+            The status byte, or None if the printer did not answer
+        """
+        if not self.is_connected or not self.connection:
+            return None
+        try:
+            self.connection.reset_input_buffer()
+            self.connection.write(STATUS_REQUEST)
+            self.connection.flush()
+            reply = self.connection.read(1)
+            return reply[0] if reply else None
+        except serial.SerialException:
+            return None
+
+    def is_online(self) -> bool:
+        """
+        Check that the printer answers and reports itself online
+
+        Returns:
+            True if the printer replied and is online, False otherwise
+        """
+        status = self.get_status()
+        return status is not None and not status & STATUS_OFFLINE_BIT
+
     def print_text(self, text: Union[str, bytes]) -> bool:
         """
         Print text to the printer
@@ -210,8 +268,8 @@ def list_available_printers():
         print("No Bluetooth printers found.")
         print("\nTroubleshooting:")
         print("1. Make sure your Netum printer is powered on")
-        print("2. Pair the printer with Windows Bluetooth settings")
-        print("3. Ensure the printer is connected (not just paired)")
+        print("2. Pair the printer in your Bluetooth settings (macOS PIN: 1234)")
+        print("3. On Windows, ensure the printer is connected (not just paired)")
         return []
     
     for i, printer in enumerate(printers, 1):
