@@ -17,6 +17,7 @@ Run:
     PRINT_API_URL=... PRINT_AGENT_TOKEN=... .venv/bin/python print_agent.py
 """
 
+import base64
 import json
 import os
 import sys
@@ -39,6 +40,13 @@ WIDTH = 32  # characters per line on 58 mm paper
 # print. Text is encoded to cp1252 to match; characters outside it print '?'.
 ESC_INIT = b"\x1b@"
 SELECT_CP1252 = b"\x1bt\x10"
+
+# Images come from the site as a packed 1-bit bitmap, 384 dots wide (48 bytes
+# a row, 1 = black, most significant bit first): the format GS v 0 takes.
+IMAGE_ROW_BYTES = 48
+MAX_IMAGE_ROWS = 800
+# GS v 0 per band of rows, so one command never holds the whole picture.
+RASTER_BAND_ROWS = 64
 
 
 def log(event: str, **fields) -> None:
@@ -64,15 +72,46 @@ class Api:
             return json.loads(response.read() or b"{}")
 
 
-def format_text_job(job: dict) -> bytes:
-    """Header, then the message wrapped to the paper width"""
+def header_lines(job: dict) -> list:
     sender = job.get("name") or "Anonymous"
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(job["createdAt"] / 1000))
-    lines = ["-" * WIDTH, f"From: {sender}"[:WIDTH], stamp, "-" * WIDTH]
+    return ["-" * WIDTH, f"From: {sender}"[:WIDTH], stamp, "-" * WIDTH]
+
+
+def encode_text(text: str) -> bytes:
+    return text.encode("cp1252", errors="replace")
+
+
+def format_text_job(job: dict) -> bytes:
+    """Header, then the message wrapped to the paper width"""
+    lines = header_lines(job)
     for paragraph in job["text"].split("\n"):
         lines.extend(textwrap.wrap(paragraph, WIDTH) or [""])
     body = "\n".join(lines) + "\n\n\n\n"
-    return ESC_INIT + SELECT_CP1252 + body.encode("cp1252", errors="replace")
+    return ESC_INIT + SELECT_CP1252 + encode_text(body)
+
+
+def format_image_job(job: dict) -> Optional[bytes]:
+    """Header, then the bitmap as GS v 0 raster bands; None if malformed"""
+    rows = job.get("rows")
+    try:
+        bitmap = base64.b64decode(job.get("bitmap", ""), validate=True)
+    except ValueError:
+        return None
+    if not isinstance(rows, int) or not 0 < rows <= MAX_IMAGE_ROWS:
+        return None
+    if len(bitmap) != rows * IMAGE_ROW_BYTES:
+        return None
+    out = [ESC_INIT, SELECT_CP1252, encode_text("\n".join(header_lines(job)) + "\n")]
+    for top in range(0, rows, RASTER_BAND_ROWS):
+        band = min(RASTER_BAND_ROWS, rows - top)
+        out.append(
+            b"\x1dv0\x00"
+            + bytes([IMAGE_ROW_BYTES & 0xFF, IMAGE_ROW_BYTES >> 8, band & 0xFF, band >> 8])
+            + bitmap[top * IMAGE_ROW_BYTES:(top + band) * IMAGE_ROW_BYTES]
+        )
+    out.append(b"\n\n\n\n")
+    return b"".join(out)
 
 
 class Agent:
@@ -97,11 +136,19 @@ class Agent:
             self.printer.disconnect()
             self.printer = None
 
-    def print_job(self, job: dict) -> bool:
-        if job.get("type") != "text":
-            log("job_skipped", key=job["key"], reason=f"unknown type {job.get('type')}")
-            return False
-        if not self.printer.print_text(format_text_job(job)):
+    def print_job(self, job: dict) -> Optional[bool]:
+        """True: printed. False: the printer failed. None: the job can never
+        print (unknown type or malformed), so it is dropped."""
+        if job.get("type") == "text":
+            data = format_text_job(job)
+        elif job.get("type") == "image":
+            data = format_image_job(job)
+        else:
+            data = None
+        if data is None:
+            log("job_skipped", key=job["key"], reason=f"bad job of type {job.get('type')}")
+            return None
+        if not self.printer.print_text(data):
             return False
         # Only a status reply after the job proves it reached the printer.
         return self.printer.is_online()
@@ -112,7 +159,11 @@ class Agent:
         if not online:
             return OFFLINE_RETRY_SECONDS
         for job in reply.get("jobs", []):
-            if self.print_job(job):
+            outcome = self.print_job(job)
+            if outcome is None:
+                # Acked so it does not block the queue on every poll.
+                self.api.post("/api/print/agent/ack", {"key": job["key"]})
+            elif outcome:
                 self.api.post("/api/print/agent/ack", {"key": job["key"]})
                 log("job_printed", key=job["key"])
             else:
