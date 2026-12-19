@@ -87,19 +87,22 @@ printers = list_available_printers()
 ```
 
 ### Receipt-Style Printing
+58 mm paper holds 32 characters per line in the default font; longer lines wrap.
+`main.py` has a receipt example that builds its lines to that width.
+
 ```python
 from netum_printer import NetumPrinter
 
 with NetumPrinter() as printer:
     if printer.is_connected:
         printer.print_line("=" * 32)
-        printer.print_line("        SAMPLE RECEIPT")
+        printer.print_line("SAMPLE RECEIPT".center(32))
         printer.print_line("=" * 32)
         printer.print_line("")
-        printer.print_line("Item 1........................$10.00")
-        printer.print_line("Item 2........................$15.50")
+        printer.print_line("Item 1....................$10.00")
+        printer.print_line("Item 2....................$15.50")
         printer.print_line("-" * 32)
-        printer.print_line("Total.........................$25.50")
+        printer.print_line("Total.....................$25.50")
         printer.print_line("=" * 32)
         printer.feed_lines(3)
 ```
