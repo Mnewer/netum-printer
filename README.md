@@ -7,7 +7,7 @@ Easy-to-use Python library for Netum Bluetooth thermal printers (NT-1809D and co
 - ✅ **Auto-discovery** - Automatically finds your Netum printer
 - ✅ **Simple API** - Clean, easy-to-use interface
 - ✅ **Windows support** - Optimized for Windows Bluetooth COM ports
-- ✅ **macOS support** - Uses the `/dev/cu.*` Bluetooth serial port, with a status check on connect
+- ✅ **macOS support** - Connects over Bluetooth RFCOMM through IOBluetooth, with a status check on connect
 - ✅ **No drivers needed** - Uses standard Bluetooth serial connection
 - ✅ **Multiple printers** - Support for multiple connected printers
 
@@ -18,14 +18,21 @@ Easy-to-use Python library for Netum Bluetooth thermal printers (NT-1809D and co
 pip install pyserial
 ```
 
+On macOS, also:
+```bash
+pip install pyobjc-framework-IOBluetooth
+```
+
+If you install into a virtual environment (`python3 -m venv .venv`), run the
+scripts with `.venv/bin/python`, or `source .venv/bin/activate` first.
+
 ### 2. Setup Your Printer
 1. Turn on your Netum printer
 2. Pair it with your computer via Bluetooth settings (PIN: `1234`)
 3. On Windows, make sure it's connected (not just paired)
 
-On macOS the printer shows up as **BlueTooth Printer** and its port is
-`/dev/cu.BlueToothPrinter`. See [macOS setup](#macos-setup) below, including
-the known limitation.
+On macOS the printer shows up as **BlueTooth Printer**. See
+[macOS setup](#macos-setup) below.
 
 ### 3. Test Connection
 ```bash
@@ -47,6 +54,16 @@ from netum_printer import NetumPrinter
 with NetumPrinter() as printer:
     if printer.is_connected:
         printer.print_line("Hello World!")
+        printer.feed_lines(2)
+```
+
+### Connect by Bluetooth Address (macOS)
+```python
+from netum_printer import NetumPrinter
+
+with NetumPrinter(address="66-22-fa-2b-78-f1") as printer:
+    if printer.is_connected:
+        printer.print_line("Hello from macOS!")
         printer.feed_lines(2)
 ```
 
@@ -93,9 +110,10 @@ with NetumPrinter() as printer:
 
 #### Constructor
 ```python
-NetumPrinter(port=None, baudrate=9600, auto_discover=True, check_status=None)
+NetumPrinter(port=None, baudrate=9600, auto_discover=True, check_status=None, address=None)
 ```
-- `port`: Specific port (e.g., "COM8" or "/dev/cu.BlueToothPrinter") or None for auto-discovery
+- `port`: Specific serial port (e.g., "COM8") or None for auto-discovery
+- `address`: macOS only. Bluetooth address (e.g., "66-22-fa-2b-78-f1"); connects over RFCOMM
 - `baudrate`: Connection speed (default: 9600)
 - `auto_discover`: Automatically find the first available printer
 - `check_status`: Ask the printer for its status on connect, and fail if it does not answer. Default: on for macOS, off elsewhere
@@ -125,25 +143,30 @@ with NetumPrinter() as printer:
 
 ### No Printers Found
 1. Make sure your Netum printer is powered on
-2. Check Bluetooth settings - on Windows the printer should be "Paired" AND "Connected"; on macOS it should be paired and `/dev/cu.BlueToothPrinter` should exist
+2. Check Bluetooth settings - on Windows the printer should be "Paired" AND "Connected"; on macOS it only needs to be paired (it shows under My Devices)
 3. Try unpairing and re-pairing the printer
 4. Restart the printer and try again
 
 ### Platform Support
 - ✅ **Windows**: Full support with COM port auto-discovery
-- ⚠️ **macOS**: Prints through the `/dev/cu.*` Bluetooth serial port (tested with the NT-1809D), but only one connection per pairing. See [Known limitation](#known-limitation-one-connection-per-pairing-macos)
+- ✅ **macOS**: Connects over RFCOMM through IOBluetooth (tested with the NT-1809D on macOS 27.2)
 - ❌ **iOS**: Not supported
 - ❓ **Linux**: May work but untested
 
 ## macOS Setup
 
 1. Pair the printer in System Settings → Bluetooth. The PIN is `1234`; `0000` is rejected.
-2. Check that the port exists: `ls /dev/cu.BlueToothPrinter`
+2. Give the app you run Python from (Terminal, iTerm, ...) Bluetooth permission:
+   System Settings → Privacy & Security → Bluetooth. Without it macOS kills
+   Python with "Abort trap: 6" and Python cannot catch it.
 3. Run `python netum_printer.py` to print a test page.
 
+Auto-discovery picks the first paired Bluetooth device whose class is
+"Imaging" or whose name contains "printer". You do not need to press Connect:
+the library opens the Bluetooth connection itself and closes it afterwards.
+
 If System Settings shows the printer under Nearby Devices with no Connect
-button, pair it from the terminal with [blueutil](https://github.com/toy/blueutil).
-Your terminal app needs Bluetooth permission (System Settings → Privacy & Security → Bluetooth):
+button, pair it from the terminal with [blueutil](https://github.com/toy/blueutil):
 
 ```bash
 brew install blueutil
@@ -152,37 +175,19 @@ blueutil --pair <printer-address> 1234
 
 Get the address with `blueutil --paired` or `system_profiler SPBluetoothDataType`.
 
-### Known limitation: one connection per pairing (macOS)
+### Why not the /dev/cu.* serial port?
 
-Observed on macOS 27.2 with the NT-1809D (2026-12-19). After the printer is
-paired, the first open of the port makes a Bluetooth link and printing works.
-Once that connection closes, later opens never start a link: the port still
-opens and accepts writes without an error, but nothing reaches the printer.
+macOS also creates a serial port for the printer (`/dev/cu.BlueToothPrinter`),
+but it gives one connection per pairing (observed on macOS 27.2, 2026-12-19).
+After the first connection closes, later opens never start a Bluetooth link:
+the port still opens and accepts writes without an error, but nothing reaches
+the printer. Turning the printer or Bluetooth off and on does not help; only
+pairing again does, for one more connection.
 
-That is why `connect()` asks the printer for its status on macOS and fails if
-it gets no answer, so a print never silently goes nowhere.
-
-What was tried:
-
-- Turning the printer off and on: no effect
-- Turning Bluetooth off and on: no effect
-- Connect in System Settings: no effect
-- Removing the printer and pairing it again: works, for one more connection
-
-The cause is not known yet. Until it is, keep one connection open for a whole
-session of printing (one `with NetumPrinter() as printer:` block) and re-pair
-when `connect()` reports no answer:
-
-```bash
-blueutil --unpair <printer-address>
-blueutil --pair <printer-address> 1234
-```
-
-To see whether a link opened, read the Bluetooth log:
-
-```bash
-log show --last 5m --predicate 'process == "bluetoothd" AND eventMessage CONTAINS "RFCOMM Connection Successful"'
-```
+An RFCOMM channel opened through IOBluetooth (`macos_rfcomm.py`) does not have
+this problem: it reconnects every time. You can still pass
+`port="/dev/cu.BlueToothPrinter"`; `connect()` then asks the printer for its
+status and fails if it gets no answer, so a print never silently goes nowhere.
 
 ### Connection Failed
 1. Close any other applications using the printer
@@ -205,6 +210,7 @@ This library has been tested with:
 
 ```
 ├── netum_printer.py    # Core printer interface module
+├── macos_rfcomm.py     # macOS Bluetooth transport (IOBluetooth RFCOMM)
 ├── main.py            # Development/testing script
 └── README.md          # This documentation
 ```
