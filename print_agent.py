@@ -47,6 +47,14 @@ IMAGE_ROW_BYTES = 48
 MAX_IMAGE_ROWS = 800
 # GS v 0 per band of rows, so one command never holds the whole picture.
 RASTER_BAND_ROWS = 64
+# Bluetooth delivers faster than the head prints, and the printer drops what
+# its buffer cannot hold. A lost byte leaves it inside a GS v 0 command,
+# eating later bytes (status queries too) as dots until it is switched off.
+# So pause after each band for about as long as the band takes to print.
+# Assumed speed, set low on purpose: 200 dot rows (25 mm) a second.
+RASTER_ROWS_PER_SECOND = 200
+# A job that fails this many times is dropped so it cannot block the queue.
+MAX_JOB_ATTEMPTS = 2
 
 
 def log(event: str, **fields) -> None:
@@ -91,8 +99,9 @@ def format_text_job(job: dict) -> bytes:
     return ESC_INIT + SELECT_CP1252 + encode_text(body)
 
 
-def format_image_job(job: dict) -> Optional[bytes]:
-    """Header, then the bitmap as GS v 0 raster bands; None if malformed"""
+def format_image_job(job: dict) -> Optional[list]:
+    """Header, then one GS v 0 command per band of rows; None if malformed.
+    Returns the parts separately so they can be sent with pauses."""
     rows = job.get("rows")
     try:
         bitmap = base64.b64decode(job.get("bitmap", ""), validate=True)
@@ -102,7 +111,7 @@ def format_image_job(job: dict) -> Optional[bytes]:
         return None
     if len(bitmap) != rows * IMAGE_ROW_BYTES:
         return None
-    out = [ESC_INIT, SELECT_CP1252, encode_text("\n".join(header_lines(job)) + "\n")]
+    out = [ESC_INIT + SELECT_CP1252 + encode_text("\n".join(header_lines(job)) + "\n")]
     for top in range(0, rows, RASTER_BAND_ROWS):
         band = min(RASTER_BAND_ROWS, rows - top)
         out.append(
@@ -111,13 +120,14 @@ def format_image_job(job: dict) -> Optional[bytes]:
             + bitmap[top * IMAGE_ROW_BYTES:(top + band) * IMAGE_ROW_BYTES]
         )
     out.append(b"\n\n\n\n")
-    return b"".join(out)
+    return out
 
 
 class Agent:
     def __init__(self, api: Api):
         self.api = api
         self.printer: Optional[NetumPrinter] = None
+        self.attempts: dict = {}
 
     def printer_online(self) -> bool:
         """Answer from the printer itself, reconnecting if the link dropped"""
@@ -140,16 +150,21 @@ class Agent:
         """True: printed. False: the printer failed. None: the job can never
         print (unknown type or malformed), so it is dropped."""
         if job.get("type") == "text":
-            data = format_text_job(job)
+            text = format_text_job(job)
+            parts = [text] if text else None
         elif job.get("type") == "image":
-            data = format_image_job(job)
+            parts = format_image_job(job)
         else:
-            data = None
-        if data is None:
+            parts = None
+        if parts is None:
             log("job_skipped", key=job["key"], reason=f"bad job of type {job.get('type')}")
             return None
-        if not self.printer.print_text(data):
-            return False
+        for part in parts:
+            if not self.printer.print_text(part):
+                return False
+            if part.startswith(b"\x1dv0"):
+                band_rows = part[6] | (part[7] << 8)
+                time.sleep(band_rows / RASTER_ROWS_PER_SECOND)
         # Only a status reply after the job proves it reached the printer.
         return self.printer.is_online()
 
@@ -160,6 +175,11 @@ class Agent:
             return OFFLINE_RETRY_SECONDS
         for job in reply.get("jobs", []):
             outcome = self.print_job(job)
+            if outcome is False:
+                self.attempts[job["key"]] = self.attempts.get(job["key"], 0) + 1
+                if self.attempts[job["key"]] >= MAX_JOB_ATTEMPTS:
+                    log("job_dropped", key=job["key"], attempts=self.attempts.pop(job["key"]))
+                    outcome = None
             if outcome is None:
                 # Acked so it does not block the queue on every poll.
                 self.api.post("/api/print/agent/ack", {"key": job["key"]})
