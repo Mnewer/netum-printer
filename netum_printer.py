@@ -10,9 +10,15 @@ Supports automatic printer discovery or manual configuration.
 
 import serial
 import serial.tools.list_ports
+import sys
 import time
 import re
 from typing import Optional, Union, List
+
+# ESC/POS real-time status request (DLE EOT 1). The printer answers with one
+# status byte; bit 3 (0x08) set means offline. It prints nothing.
+STATUS_REQUEST = b'\x10\x04\x01'
+STATUS_OFFLINE_BIT = 0x08
 
 
 def discover_netum_printers() -> List[dict]:
@@ -24,9 +30,15 @@ def discover_netum_printers() -> List[dict]:
         [{'port': 'COM8', 'description': '...', 'bt_address': '66:22:FA:2B:78:F1'}]
     """
     printers = []
-    
-    # Get all Bluetooth COM ports
+
+    if sys.platform == 'darwin':
+        # macOS: talk to paired printers over RFCOMM, not /dev/cu.* (one
+        # connection per pairing there). See macos_rfcomm.py.
+        from macos_rfcomm import find_paired_printers
+        return find_paired_printers()
+
     ports = list(serial.tools.list_ports.comports())
+    # Windows: Bluetooth COM ports say "Bluetooth" in the description
     bt_ports = [p for p in ports if 'bluetooth' in p.description.lower()]
     
     for port in bt_ports:
@@ -54,21 +66,39 @@ def discover_netum_printers() -> List[dict]:
 class NetumPrinter:
     """Interface for Netum Bluetooth thermal printers"""
     
-    def __init__(self, port: Optional[str] = None, baudrate: int = 9600, auto_discover: bool = True):
+    def __init__(self, port: Optional[str] = None, baudrate: int = 9600, auto_discover: bool = True,
+                 check_status: Optional[bool] = None, address: Optional[str] = None):
         """
         Initialize printer connection parameters
         
         Args:
-            port: COM port for the printer (None for auto-discovery)
+            port: Serial port for the printer, e.g. "COM8" (None for auto-discovery)
+            address: macOS only: Bluetooth address of the printer, e.g.
+                "66-22-fa-2b-78-f1". Connects over RFCOMM instead of a serial port.
             baudrate: Connection speed (default: 9600)
             auto_discover: Automatically find the first available Netum printer
+            check_status: Ask the printer for its status on connect and fail if
+                it does not answer. Default: on for macOS, off elsewhere.
         """
         self.baudrate = baudrate
-        self.connection: Optional[serial.Serial] = None
+        # On macOS an open /dev/cu.* port can accept writes and drop them
+        # without an error. Only a status reply proves the link is live.
+        self.check_status = sys.platform == 'darwin' if check_status is None else check_status
+        self.connection = None
         self.is_connected = False
-        
+        self.address = address
+        self.port = port
+
+        # macOS: auto-discover a paired printer and connect over RFCOMM
+        if sys.platform == 'darwin' and port is None and address is None and auto_discover:
+            printers = discover_netum_printers()
+            if printers:
+                self.address = printers[0]['bt_address']
+                print(f"Auto-discovered {printers[0]['description']} at {self.address}")
+            else:
+                print("No paired Bluetooth printer found. Pair it first (PIN 1234).")
         # Auto-discover printer if no port specified
-        if port is None and auto_discover:
+        elif port is None and address is None and auto_discover:
             printers = discover_netum_printers()
             if printers:
                 # Prefer COM8 if it exists (known working port)
@@ -92,8 +122,6 @@ class NetumPrinter:
             else:
                 print("No Bluetooth printers found. Please specify port manually.")
                 self.port = None
-        else:
-            self.port = port
     
     def connect(self) -> bool:
         """
@@ -102,22 +130,38 @@ class NetumPrinter:
         Returns:
             True if connection successful, False otherwise
         """
-        if self.port is None:
+        if self.port is None and self.address is None:
             print("No printer port specified. Use auto_discover=True or provide port manually.")
             return False
             
+        if self.address and sys.platform != 'darwin':
+            print("Connecting by Bluetooth address is macOS only. Use port= on this system.")
+            return False
+
+        target = self.address or self.port
         try:
-            self.connection = serial.Serial(
-                port=self.port,
-                baudrate=self.baudrate,
-                bytesize=8,
-                parity=serial.PARITY_NONE,
-                stopbits=1,
-                timeout=3,
-                write_timeout=3
-            )
+            if self.address:
+                from macos_rfcomm import RFCOMMConnection
+                self.connection = RFCOMMConnection(self.address)
+            else:
+                self.connection = serial.Serial(
+                    port=self.port,
+                    baudrate=self.baudrate,
+                    bytesize=8,
+                    parity=serial.PARITY_NONE,
+                    stopbits=1,
+                    timeout=3,
+                    write_timeout=3
+                )
             self.is_connected = True
-            print(f"Connected to Netum printer on {self.port}")
+
+            if self.check_status and not self.is_online():
+                print(f"Connected to {target}, but the printer did not answer a status request.")
+                print("Nothing sent to it would print. See Troubleshooting in the README.")
+                self.disconnect()
+                return False
+
+            print(f"Connected to Netum printer on {target}")
             return True
             
         except serial.SerialException as e:
@@ -131,11 +175,42 @@ class NetumPrinter:
     
     def disconnect(self) -> None:
         """Disconnect from the printer"""
-        if self.connection and self.connection.is_open:
+        if self.connection:
+            # Close even when the link already dropped, so the Bluetooth
+            # connection is released too.
             self.connection.close()
+            self.connection = None
             self.is_connected = False
             print("Disconnected from printer")
     
+    def get_status(self) -> Optional[int]:
+        """
+        Ask the printer for its real-time status (ESC/POS DLE EOT 1)
+
+        Returns:
+            The status byte, or None if the printer did not answer
+        """
+        if not self.is_connected or not self.connection:
+            return None
+        try:
+            self.connection.reset_input_buffer()
+            self.connection.write(STATUS_REQUEST)
+            self.connection.flush()
+            reply = self.connection.read(1)
+            return reply[0] if reply else None
+        except serial.SerialException:
+            return None
+
+    def is_online(self) -> bool:
+        """
+        Check that the printer answers and reports itself online
+
+        Returns:
+            True if the printer replied and is online, False otherwise
+        """
+        status = self.get_status()
+        return status is not None and not status & STATUS_OFFLINE_BIT
+
     def print_text(self, text: Union[str, bytes]) -> bool:
         """
         Print text to the printer
@@ -210,12 +285,12 @@ def list_available_printers():
         print("No Bluetooth printers found.")
         print("\nTroubleshooting:")
         print("1. Make sure your Netum printer is powered on")
-        print("2. Pair the printer with Windows Bluetooth settings")
-        print("3. Ensure the printer is connected (not just paired)")
+        print("2. Pair the printer in your Bluetooth settings (PIN: 1234)")
+        print("3. On Windows, ensure the printer is connected (not just paired)")
         return []
     
     for i, printer in enumerate(printers, 1):
-        print(f"{i}. Port: {printer['port']}")
+        print(f"{i}. Port: {printer['port'] or 'RFCOMM (macOS)'}")
         print(f"   Description: {printer['description']}")
         if printer['bt_address']:
             print(f"   Bluetooth Address: {printer['bt_address']}")
@@ -249,4 +324,4 @@ def test_connection() -> bool:
 
 
 if __name__ == "__main__":
-    test_connection()
+    sys.exit(0 if test_connection() else 1)
