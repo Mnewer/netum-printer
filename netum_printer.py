@@ -307,4 +307,4 @@ def test_connection() -> bool:
 
 
 if __name__ == "__main__":
-    test_connection()
+    sys.exit(0 if test_connection() else 1)
